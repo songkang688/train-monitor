@@ -488,7 +488,38 @@ def _progress_from_log(path: Path) -> dict:
     if found:
         found["phase"] = "验证" if last_val > last_train else "训练"
     else:
+        tqdm_pref_re = re.compile(
+            r"(?:^|\s)(train|val|valid|eval|test|epoch)\s*#?(\d+)(?:\s*/\s*(\d+))?\s*:\s*(\d+)%\|[^|]*\|\s*(\d+)\s*/\s*(\d+)\s*\[([^\s<\]]+)<([^\s,\]]+)(?:,\s*([^\],]+))?",
+            re.I,
+        )
+        iter_re = re.compile(
+            r"\b(?:iter(?:ation)?|step|global_step)\s*[:=\[]?\s*(\d+)\s*/\s*(\d+)\]?",
+            re.I,
+        )
         for piece in reversed(pieces):
+            tp = tqdm_pref_re.search(piece)
+            if tp:
+                tag, ep_s, tot_s, pct, cur, tot_b, elapsed, rem, spd = tp.groups()
+                found = {
+                    "epoch_now": int(ep_s),
+                    "total": int(tot_s) if tot_s else None,
+                    "batch_pct": int(pct), "batch": int(cur), "batches": int(tot_b),
+                    "elapsed": elapsed.strip(), "remain": rem.strip(), "speed": (spd or "").strip(),
+                    "phase": "验证" if tag.lower() in {"val", "valid", "eval", "test"} else "训练",
+                }
+                break
+            im = iter_re.search(piece)
+            if im:
+                cur_i, tot_i = int(im.group(1)), int(im.group(2))
+                found = {
+                    "epoch_now": cur_i,
+                    "total": tot_i if tot_i > 0 else None,
+                    "batch": cur_i,
+                    "batches": tot_i if tot_i > 0 else None,
+                    "batch_pct": min(100, round(100 * cur_i / tot_i)) if tot_i > 0 else None,
+                    "phase": "验证" if re.search(r"\b(?:val|valid|eval|test)\b", piece, re.I) else "迭代",
+                }
+                break
             tm = TQDM_PROG.search(piece)
             if tm:
                 pct, cur, tot, elapsed, rem, spd = tm.groups()
@@ -498,16 +529,18 @@ def _progress_from_log(path: Path) -> dict:
                     "phase": "验证" if re.search(r"\b(?:val|eval|test)\b", piece, re.I) else "训练",
                 }
                 break
-        for piece in reversed(pieces):
-            em = cm.EPOCH_RE.search(piece)
-            if em:
-                ep = int(em.group(1) or em.group(3))
-                tot = em.group(2) or em.group(4)
-                found.setdefault("epoch_now", ep)
-                if tot and tot.isdigit():
-                    found.setdefault("total", int(tot))
-                found.setdefault("phase", "验证" if re.search(r"\b(?:val|eval|valid)\b", piece, re.I) else "训练")
-                break
+        if found.get("epoch_now") is None or found.get("total") is None:
+            for piece in reversed(pieces):
+                em = cm.EPOCH_RE.search(piece)
+                if em:
+                    ep = int(em.group(1) or em.group(3))
+                    tot = em.group(2) or em.group(4)
+                    if found.get("epoch_now") is None:
+                        found["epoch_now"] = ep
+                    if found.get("total") is None and tot and tot.isdigit():
+                        found["total"] = int(tot)
+                    found.setdefault("phase", "验证" if re.search(r"\b(?:val|eval|valid)\b", piece, re.I) else "训练")
+                    break
     alert = ""
     for piece in reversed(pieces[-120:]):
         if re.search(r"Traceback|CUDA out of memory|OutOfMemory|ChildFailedError|RuntimeError:|AssertionError", piece):
@@ -946,6 +979,59 @@ def _args_yaml_val(folder: Path, key: str) -> str:
     return ""
 
 
+_TOTAL_CACHE: dict[str, tuple[tuple | None, int | None]] = {}
+
+
+def _infer_total_epochs(run_dir: Path | None, cmd: str = "") -> int | None:
+    if cmd:
+        for pat in (
+            r"--(?:max[_-]?epochs|num[_-]?train[_-]?epochs|total[_-]?epochs|epochs)(?:\s+|=)(\d+)",
+            r"--(?:max[_-]?iters|total[_-]?iters|max[_-]?steps|total[_-]?steps)(?:\s+|=)(\d+)",
+        ):
+            m = re.search(pat, cmd, re.I)
+            if m and int(m.group(1)) > 0:
+                return int(m.group(1))
+    if not run_dir or not run_dir.is_dir():
+        return None
+    json_names = ("run_config.json", "config.json", "trainer_state.json", "args.json", "hparams.json")
+    sig = tuple(_file_sig(run_dir / nm) for nm in json_names)
+    hit = _TOTAL_CACHE.get(str(run_dir))
+    if hit and hit[0] == sig:
+        return hit[1]
+    found: int | None = None
+    keys_ep = ("epochs", "max_epochs", "num_train_epochs", "total_epochs", "num_epochs")
+    keys_it = ("max_iters", "total_iters", "max_steps", "total_steps")
+    for nm in json_names:
+        p = run_dir / nm
+        if not p.is_file():
+            continue
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8", errors="replace")[:200000])
+        except (OSError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        pools = [obj]
+        for subk in ("arguments", "args", "train", "training", "config", "trainer"):
+            if isinstance(obj.get(subk), dict):
+                pools.append(obj[subk])
+        for key_group in (keys_ep, keys_it):
+            for pool in pools:
+                for k in key_group:
+                    val = pool.get(k)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                        found = int(val)
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+        if found is not None:
+            break
+    _TOTAL_CACHE[str(run_dir)] = (sig, found)
+    return found
+
+
 def snapshot() -> dict:
     cfg = load_config()
     now = time.time()
@@ -1058,7 +1144,7 @@ def snapshot() -> dict:
         path_str = str(folder) if folder else ""
         raw_name = (folder.name if folder else "") or (live or {}).get("name") or "未命名"
         dev = (live or {}).get("device") or (_clean_device(_args_yaml_val(folder, "device"), path_str) if folder else "")
-        total = prog.get("total") or met.get("total") or (_f(_args_yaml_val(folder, "epochs")) if folder else None)
+        total = prog.get("total") or met.get("total") or (_f(_args_yaml_val(folder, "epochs")) if folder else None) or _infer_total_epochs(folder, (live or {}).get("cmd") or "")
         if total is not None:
             total = int(total)
         ep_done = int(met.get("epoch_done") or 0)
